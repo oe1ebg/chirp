@@ -1,6 +1,5 @@
 import os
 import unittest
-from unittest import mock
 
 from tests.unit import base  # noqa: F401 (installs _)
 from chirp import chirp_common, errors, memmap
@@ -25,13 +24,18 @@ def make_image():
 
 
 def blocks():
-    """Address and length of the radio's transfer units"""
-    plan = [(0, 16)]
-    addr = 0x30
-    for size in [32] * 193 + [16] * 6 + [5, 7, 24]:
-        plan.append((addr, size))
-        addr += size
-    assert addr == ft3185.MEMSIZE
+    """Address and length of the radio's transfer units, from recordings
+    of the radio: (first address, number of blocks, block size)"""
+    plan = []
+    for addr, count, size in (
+            (0x0000, 1, 16), (0x0030, 7, 32), (0x0110, 1, 16),
+            (0x0120, 5, 32), (0x01C0, 2, 16), (0x01E0, 7, 32),
+            (0x02C0, 1, 5), (0x02C5, 111, 32), (0x10A5, 1, 16),
+            (0x10B5, 3, 32), (0x1115, 1, 7), (0x111C, 1, 16),
+            (0x112C, 55, 32), (0x180C, 1, 24), (0x1824, 5, 32),
+            (0x18C4, 1, 16)):
+        plan += [(addr + i * size, size) for i in range(count)]
+    assert plan[-1][0] + plan[-1][1] == ft3185.MEMSIZE
     return plan
 
 
@@ -99,11 +103,6 @@ class TestFT3185Transfer(unittest.TestCase):
     def setUp(self):
         self.image = make_image()
         self.statuses = []
-        self._timeouts = (ft3185.START_TIMEOUT, ft3185.FRAME_TIMEOUT)
-        ft3185.START_TIMEOUT = ft3185.FRAME_TIMEOUT = 0.05
-
-    def tearDown(self):
-        ft3185.START_TIMEOUT, ft3185.FRAME_TIMEOUT = self._timeouts
 
     def radio(self, pipe):
         r = ft3185.FT3185Radio(None)
@@ -123,9 +122,9 @@ class TestFT3185Transfer(unittest.TestCase):
         return out
 
     def test_plan(self):
-        plan = blocks()
-        self.assertEqual(len(plan), 203)
-        self.assertEqual(sum(size for _, size in plan), 6324)
+        self.assertEqual(ft3185.BLOCKS, blocks())
+        self.assertEqual(len(ft3185.BLOCKS), 203)
+        self.assertEqual(sum(size for _, size in ft3185.BLOCKS), 6324)
 
     def test_download(self):
         # every ACK releases the radio's next frame
@@ -157,17 +156,26 @@ class TestFT3185Transfer(unittest.TestCase):
         # start ACK + frames 0..9 ACKed (the first frame is block 0)
         self.assertEqual(len(pipe.acks()), 1 + 10)
 
-    def test_download_missing_coverage(self):
+    def test_download_missing_block(self):
         pipe = FakeRadio([START] + self.frames(skip=(0x0030,)) +
                          [END, b''])
         self.assertRaises(errors.RadioError, ft3185._download,
                           self.radio(pipe))
+        # start ACK + block 0
+        self.assertEqual(len(pipe.acks()), 2)
 
-    def test_download_outside_image(self):
+    def test_download_other_block(self):
         frame = bytes([0x54, 35, 0x18, 0xD0]) + bytes(32)
         pipe = FakeRadio([START, frame + ck(frame), b''])
         self.assertRaises(errors.RadioError, ft3185._download,
                           self.radio(pipe))
+        self.assertEqual(len(pipe.acks()), 1)
+
+    def test_download_short_frame(self):
+        pipe = FakeRadio([START, self.frames()[0][:-3], b''])
+        with self.assertRaises(errors.RadioError) as ctx:
+            ft3185._download(self.radio(pipe))
+        self.assertIn('Short frame', str(ctx.exception))
         self.assertEqual(len(pipe.acks()), 1)
 
     def test_no_response(self):
@@ -178,26 +186,25 @@ class TestFT3185Transfer(unittest.TestCase):
             self.assertRaises(errors.RadioNoResponse, transfer, r)
             self.assertEqual(pipe.written, [])
 
-    def test_start_found_in_noise(self):
-        # Each prefix holds a byte that looks like the begin of a start frame
-        for noise in (b'\x53', b'\x53\x03', b'\x00\x53\x53', END + b'\x53'):
-            pipe = FakeRadio([noise + START] + self.frames() + [END, b''])
-            mmap = ft3185._download(self.radio(pipe))
-            self.assertEqual(mmap.get_packed(), self.image)
-
-    def test_endless_noise_times_out(self):
-        pipe = mock.Mock()
-        pipe.read.return_value = b'\x00'
-        with self.assertRaises(errors.RadioError) as ctx:
-            ft3185._download(self.radio(pipe))
-        self.assertNotIsInstance(ctx.exception, errors.RadioNoResponse)
-        pipe.write.assert_not_called()
+    def test_other_data_is_not_a_start(self):
+        for data in (b'\x00', b'\x00\x00\x00\x00', END, b'\x53' + START):
+            pipe = FakeRadio([data])
+            with self.assertRaises(errors.RadioError) as ctx:
+                ft3185._download(self.radio(pipe))
+            self.assertNotIsInstance(ctx.exception, errors.RadioNoResponse)
+            self.assertEqual(pipe.written, [])
 
     def test_radio_stops_halfway(self):
         pipe = FakeRadio([START] + self.frames()[:10] + [b''])
         with self.assertRaises(errors.RadioError) as ctx:
             ft3185._download(self.radio(pipe))
         self.assertIn('stopped responding', str(ctx.exception))
+
+    def test_download_end_early(self):
+        pipe = FakeRadio([START] + self.frames()[:10] + [END, b''])
+        with self.assertRaises(errors.RadioError) as ctx:
+            ft3185._download(self.radio(pipe))
+        self.assertIn('too early', str(ctx.exception))
 
     def test_download_other_model_refused(self):
         self.image = b'AH099X' + self.image[6:]
@@ -232,23 +239,15 @@ class TestFT3185Transfer(unittest.TestCase):
         self.assertEqual(len(pipe.acks()), 2)
         self.assertEqual(self.statuses[-1].cur, self.statuses[-1].max)
 
-    def test_upload_out_of_range(self):
-        plan = [(0, 16), (0x18D0, 32)]
-        pipe = UploadRadio(plan)
-        r = self.radio(pipe)
-        r._mmap = memmap.MemoryMapBytes(self.image)
-        self.assertRaises(errors.RadioError, ft3185._upload, r)
-        self.assertEqual(len(pipe.answers), 1)
-        self.assertEqual(pipe.written[-1], pipe.answers[0])
-
-    def test_upload_calibration_refused(self):
-        plan = [(0, 16), (0x0020, 16)]
-        pipe = UploadRadio(plan)
-        r = self.radio(pipe)
-        r._mmap = memmap.MemoryMapBytes(self.image)
-        self.assertRaises(errors.RadioError, ft3185._upload, r)
-        self.assertEqual(len(pipe.answers), 1)
-        self.assertEqual(pipe.written[-1], pipe.answers[0])
+    def test_upload_other_request(self):
+        # Outside the image, the calibration data, another size, a repeat
+        for other in ((0x18D0, 32), (0x0020, 16), (0x0030, 16), (0, 16)):
+            pipe = UploadRadio([(0, 16), other])
+            r = self.radio(pipe)
+            r._mmap = memmap.MemoryMapBytes(self.image)
+            self.assertRaises(errors.RadioError, ft3185._upload, r)
+            self.assertEqual(len(pipe.answers), 1)
+            self.assertEqual(pipe.written[-1], pipe.answers[0])
 
     def test_upload_bad_request(self):
         bad = bytes([0x52, 4, 0, 0x30, 32, 0])  # wrong checksum
@@ -282,13 +281,6 @@ class TestFT3185Transfer(unittest.TestCase):
         self.assertRaises(errors.RadioError, ft3185._upload, r)
         self.assertEqual(len(pipe.answers), 100)
 
-    def test_upload_repeats_do_not_count_twice(self):
-        plan = blocks()
-        pipe = UploadRadio(plan[:1] + plan[1:2] * 2 + plan[2:-1])
-        r = self.radio(pipe)
-        r._mmap = memmap.MemoryMapBytes(self.image)
-        self.assertRaises(errors.RadioError, ft3185._upload, r)
-
 
 IMAGE = os.path.join(os.path.dirname(__file__), '..', 'images',
                      'Yaesu_FT-3185.img')
@@ -306,25 +298,59 @@ class TestFT3185Memory(unittest.TestCase):
         return (list(range(rf.memory_bounds[0], rf.memory_bounds[1] + 1)) +
                 list(rf.valid_special_chans))
 
-    def test_roundtrip_identical(self):
+    def test_roundtrip(self):
         before = self.radio.get_mmap().get_packed()
         for number in self.all_numbers():
             self.radio.set_memory(self.radio.get_memory(number))
         after = self.radio.get_mmap().get_packed()
-        diff = [hex(i) for i in range(len(before)) if before[i] != after[i]]
-        self.assertEqual(diff, [])
+        diff = [i for i in range(len(before)) if before[i] != after[i]]
+        # L0 to U1 have no name, but the bit to show it: the radio would
+        # show an empty name, so the bit is cleared. Memory 8 is TSQL-R
+        # with another TX tone, which CHIRP has no mode for: its TX tone
+        # (byte 13) follows the RX tone.
+        self.assertEqual(diff, [0x2A8, 0x2A9, 0x2AA, 0x2AB,
+                                0x2C5 + 8 * 16 + 13])
 
-    def test_dtcs_edit_sets_rx(self):
+    def test_different_codes_are_cross(self):
         mem = self.radio.get_memory(7)
-        self.assertEqual(mem.tmode, 'DTCS')
-        self.assertEqual(mem.dtcs, 125)
+        self.assertEqual((mem.tmode, mem.cross_mode, mem.dtcs, mem.rx_dtcs),
+                         ('Cross', 'DTCS->DTCS', 125, 143))
+        mem.tmode = 'DTCS'
         mem.dtcs = 754
         self.radio.set_memory(mem)
         _mem = self.raw(7)
         code = chirp_common.DTCS_CODES.index(754)
         self.assertEqual(int(_mem.tx_dcs), code)
         self.assertEqual(int(_mem.rx_dcs), code)
-        self.assertEqual(self.radio.get_memory(7).dtcs, 754)
+        mem = self.radio.get_memory(7)
+        self.assertEqual((mem.tmode, mem.dtcs), ('DTCS', 754))
+
+    def test_cross_modes(self):
+        values = {'rtone': 100.0, 'ctone': 123.0, 'dtcs': 754,
+                  'rx_dtcs': 125}
+        used = {'Tone->Tone': (2, ('rtone', 'ctone')),
+                'DTCS->DTCS': (3, ('dtcs', 'rx_dtcs')),
+                'DTCS->': (6, ('dtcs',)),
+                'Tone->DTCS': (7, ('rtone', 'rx_dtcs')),
+                'DTCS->Tone': (8, ('dtcs', 'ctone'))}
+        rf = self.radio.get_features()
+        self.assertEqual(sorted(rf.valid_cross_modes), sorted(used))
+        # The radio's STEP menu has no 9 kHz
+        self.assertNotIn(9.0, rf.valid_tuning_steps)
+        for cross_mode, (nibble, fields) in used.items():
+            mem = self.radio.get_memory(0)
+            mem.tmode = 'Cross'
+            mem.cross_mode = cross_mode
+            for field, value in values.items():
+                setattr(mem, field, value)
+            self.assertEqual(self.radio.validate_memory(mem), [])
+            self.radio.set_memory(mem)
+            self.assertEqual(int(self.raw(0).tmode), nibble)
+            mem = self.radio.get_memory(0)
+            self.assertEqual((mem.tmode, mem.cross_mode),
+                             ('Cross', cross_mode))
+            for field in fields:
+                self.assertEqual(getattr(mem, field), values[field])
 
     def test_dtcs_new_memory(self):
         number = next(n for n in range(200)
@@ -340,20 +366,13 @@ class TestFT3185Memory(unittest.TestCase):
         self.assertEqual(int(_mem.tx_dcs), code)
         self.assertEqual(int(_mem.rx_dcs), code)
 
-    def test_dtcs_mode_change_sets_rx(self):
-        mem = self.radio.get_memory(0)
-        mem.tmode = 'DTCS'
-        mem.dtcs = 125
-        self.radio.set_memory(mem)
-        _mem = self.raw(0)
-        self.assertEqual(int(_mem.rx_dcs), int(_mem.tx_dcs))
-
-    def test_tsql_r_unchanged(self):
+    def test_tsql_r_sets_both(self):
         mem = self.radio.get_memory(8)
-        self.assertEqual(mem.tmode, 'TSQL-R')
-        before = self.raw(8).get_raw(asbytes=True)
+        self.assertEqual((mem.tmode, mem.ctone), ('TSQL-R', 131.8))
         self.radio.set_memory(mem)
-        self.assertEqual(self.raw(8).get_raw(asbytes=True), before)
+        _mem = self.raw(8)
+        tone = chirp_common.TONES.index(131.8)
+        self.assertEqual((int(_mem.tx_tone), int(_mem.rx_tone)), (tone, tone))
 
     def test_tsql_edit_sets_both(self):
         mem = self.radio.get_memory(8)
@@ -373,43 +392,16 @@ class TestFT3185Memory(unittest.TestCase):
         self.radio.set_memory(mem)
         return self.raw(number)
 
-    def test_copy_and_undo_keep_the_record(self):
-        # 7 is DTCS with a different RX code, 8 is TSQL-R with a different
-        # TX tone; CHIRP shows only one half of each pair.
-        for number in (7, 8):
-            before = self.raw(number).get_raw(asbytes=True)
+    def test_copy_keeps_the_record(self):
+        for number in (0, 2, 4, 7):
+            before = self.raw(number).get_raw()
             mem = self.radio.get_memory(number)
             for target in (50, 'L9'):
-                copy = self.copy_to(mem, target)
-                self.assertEqual(copy.get_raw(asbytes=True), before)
+                self.assertEqual(self.copy_to(mem, target).get_raw(), before)
             self.radio.erase_memory(number)
             self.assertTrue(self.radio.get_memory(number).empty)
             self.radio.set_memory(mem)
-            self.assertEqual(self.raw(number).get_raw(asbytes=True), before)
-
-    def test_edit_and_undo_restore_the_pair(self):
-        for number in (7, 8):
-            before = self.raw(number).get_raw(asbytes=True)
-            mem = self.radio.get_memory(number)
-            for edit in ({'tmode': ''}, {'tmode': 'Tone'},
-                         {'tmode': 'TSQL', 'ctone': 100.0},
-                         {'tmode': 'DTCS', 'dtcs': 754}):
-                new = mem.dupe()
-                for field, value in edit.items():
-                    setattr(new, field, value)
-                self.radio.set_memory(new)
-                self.radio.set_memory(mem)
-                self.assertEqual(self.raw(number).get_raw(asbytes=True),
-                                 before)
-
-    def test_copy_over_other_memory_keeps_the_pair(self):
-        self.raw(7).rx_dcs = 0
-        self.raw(8).tx_tone = 8
-        for number in (7, 8):
-            # Both hidden values are the defaults, which the target has too
-            copy = self.copy_to(self.radio.get_memory(number), 0)
-            self.assertEqual(copy.get_raw(asbytes=True),
-                             self.raw(number).get_raw(asbytes=True))
+            self.assertEqual(self.raw(number).get_raw(), before)
 
     def test_hidden_tone_change_is_not_sent(self):
         # CHIRP's band plan may set rtone when the user edits the frequency
@@ -424,13 +416,6 @@ class TestFT3185Memory(unittest.TestCase):
             self.radio.set_memory(mem)
             _mem = self.raw(number)
             self.assertEqual(int(_mem.tx_tone), int(_mem.rx_tone))
-
-    def test_different_pair_is_shown(self):
-        for number, text in ((7, 'TX 125, RX 143'), (8, 'TX 123.0, RX 131.8')):
-            setting = self.radio.get_memory(number).extra['tone_pair']
-            self.assertEqual(str(setting.value), text)
-            self.assertFalse(setting.value.get_mutable())
-        self.assertNotIn('tone_pair', self.radio.get_memory(0).extra)
 
     def test_copy_from_other_radio_sets_both(self):
         mem = chirp_common.Memory(8)
@@ -473,7 +458,7 @@ class TestFT3185Memory(unittest.TestCase):
             self.assertTrue(self.radio.validate_memory(mem))
 
     def test_extras(self):
-        values = {'ext_tone': 'D Code', 'auto_step': False,
+        values = {'tmode': True, 'auto_step': False,
                   'bell': '5 times', 'clock_shift': True,
                   'priority': True, 'show_name': False}
         for number in (0, 'L0', 'HOME'):
@@ -489,7 +474,7 @@ class TestFT3185Memory(unittest.TestCase):
             self.assertEqual(mem.name, 'TEST')
             for name, value in values.items():
                 self.assertEqual(str(mem.extra[name].value), str(value))
-        self.assertEqual(int(self.raw(0).tmode), 6)
+        self.assertEqual(int(self.raw(0).tmode), 5)
 
     def test_copy_keeps_show_name_off(self):
         mem = self.radio.get_memory(0)
@@ -509,15 +494,32 @@ class TestFT3185Memory(unittest.TestCase):
         self.copy_to(mem, 50)
         self.assertEqual(int(self.radio._memobj.info[50].show_name), 0)
 
-    def test_new_name_is_shown(self):
-        mem = self.radio.get_memory(0)
-        mem.name = ''
-        self.radio.set_memory(mem)
-        self.assertEqual(int(self.radio._memobj.info[0].show_name), 0)
-        mem = self.radio.get_memory(0)
+    def test_other_radio_memory_gets_defaults(self):
+        self.radio._memobj.info[0].priority = 1
+        self.radio._memobj.info[0].show_name = 0
+        self.raw(0).bell = 3
+        mem = chirp_common.Memory(0)
+        mem.freq = 145500000
         mem.name = 'TEST'
         self.radio.set_memory(mem)
-        self.assertEqual(int(self.radio._memobj.info[0].show_name), 1)
+        info = self.radio._memobj.info[0]
+        self.assertEqual((int(info.priority), int(info.show_name)), (0, 1))
+        self.assertEqual(self.raw(0).get_raw()[:4], bytes.fromhex('20000020'))
+        self.assertEqual(self.radio._memobj.names[0].get_raw(),
+                         b'TEST' + b'\xff' * 4)
+
+    def test_no_name_shows_the_frequency(self):
+        # The radio shows an empty name if the bit is set without a name
+        for mem in (chirp_common.Memory(50), self.radio.get_memory(0)):
+            mem.number = 50
+            mem.freq = 145500000
+            mem.name = ''
+            self.radio.set_memory(mem)
+            self.assertEqual(int(self.radio._memobj.info[50].show_name), 0)
+            mem = self.radio.get_memory(50)
+            mem.name = 'TEST'
+            self.radio.set_memory(mem)
+            self.assertEqual(int(self.radio._memobj.info[50].show_name), 1)
 
     def test_special_numbers_locked(self):
         # The memory editor moves a memory by changing only its number.
@@ -528,17 +530,17 @@ class TestFT3185Memory(unittest.TestCase):
             with self.assertRaises(chirp_common.ImmutableValueError):
                 mem.number = 199
 
-    def test_unknown_values_kept(self):
+    def test_unknown_values_replaced(self):
         _mem = self.raw(0)
         _mem.step, _mem.duplex, _mem.tmode, _mem.power = 12, 7, 9, 5
-        before = _mem.get_raw(asbytes=True)
+        _mem.bell = 6
         mem = self.radio.get_memory(0)
+        self.assertEqual((mem.tuning_step, mem.duplex, mem.tmode),
+                         (5.0, '', ''))
         self.radio.set_memory(mem)
-        self.assertEqual(self.raw(0).get_raw(asbytes=True), before)
-        mem.tmode = 'Tone'
-        mem.duplex = '-'
-        self.radio.set_memory(mem)
-        self.assertEqual((int(_mem.duplex), int(_mem.tmode)), (1, 1))
+        self.assertEqual(
+            [int(i) for i in (_mem.step, _mem.duplex, _mem.tmode,
+                              _mem.power, _mem.bell)], [0, 0, 0, 2, 0])
 
     def test_home_cannot_be_deleted(self):
         mem = self.radio.get_memory('HOME')
@@ -556,23 +558,20 @@ class TestFT3185Memory(unittest.TestCase):
         mem = self.radio.get_memory('P1')
         self.assertEqual(mem.extd_number, 'P1')
 
-    def test_pmg_warns_about_name_and_skip(self):
+    def test_pmg_name_and_skip_fixed(self):
         # Used and empty slots behave the same
         for name in ('P1', 'P5'):
+            existing = self.radio.get_memory(name)
+            self.assertIn('name', existing.immutable)
+            self.assertIn('skip', existing.immutable)
+            self.assertEqual((existing.name, existing.skip), ('', ''))
             mem = self.radio.get_memory(0)
             mem.name = 'TEST'
-            mem.skip = 'S'
-            mem.number = self.radio.get_memory(name).number
+            mem.number = existing.number
             mem.extd_number = name
-            msgs = self.radio.validate_memory(mem)
-            self.assertEqual([type(m) for m in msgs],
-                             [chirp_common.ValidationWarning])
-            self.radio.check_set_memory_immutable_policy(
-                self.radio.get_memory(name), mem)
-            self.radio.set_memory(mem)
-            mem = self.radio.get_memory(name)
-            self.assertEqual((mem.name, mem.skip), ('', ''))
-            self.assertEqual(self.radio.validate_memory(mem), [])
+            self.assertRaises(
+                chirp_common.ImmutableValueError,
+                self.radio.check_set_memory_immutable_policy, existing, mem)
 
     def test_pmg_bad_count(self):
         self.radio._memobj.pmg_count = 255
@@ -654,36 +653,30 @@ class TestFT3185Settings(unittest.TestCase):
         self.radio.set_settings(self.radio.get_settings())
         self.assertEqual(self.image(), before)
 
-    def test_unusual_values_kept(self):
-        # Lists show an unknown value, booleans count any non-zero as on
+    def test_unusual_values(self):
+        # A number that is not in the list stays until the user picks one;
+        # any non-zero is on
         self.radio._memobj.settings.apo = 9
         self.radio._memobj.settings.bclo = 2
-        self.radio._memobj.settings.pager_rx[0] = 0
-        self.test_unchanged()
-        self.change('APO', '1.0H')
-        self.change('APO', 'OFF')
-
-    def test_unknown_value_can_be_restored(self):
-        self.radio._memobj.settings.apo = 9
         settings = self.radio.get_settings()
-        element, = [s for s in settings.walk() if s.get_shortname() == 'APO']
-        for value, raw in (('1.0H', 2), ('Unknown (9)', 9)):
-            element.value = value
-            self.radio.set_settings(settings)
-            self.assertEqual(int(self.radio._memobj.settings.apo), raw)
+        self.assertTrue(settings['basic']['settings_bclo'].value)
+        self.radio.set_settings(settings)
+        self.assertEqual(int(self.radio._memobj.settings.apo), 9)
+        self.assertEqual(self.change('APO', '1.0H'), {0xB0: 2})
 
     def test_addresses(self):
         self.radio._memobj.settings.pager_tx = [1, 1]
         self.assertEqual(self.change('AR MOD', 'OUTRNG'), {0xB1: 2})
-        self.assertEqual(self.change('PAG.CDT tone 2', '254.1'), {0xC2: 50})
+        self.assertEqual(self.change('PAG.CDT tone 2', '50 (254.1)'),
+                         {0xC2: 50})
         self.assertEqual(self.change('PMG auto scan', 'Manual'), {0x1105: 0})
 
     def test_dtmf(self):
         for text, raw in (('123ABC*#', b'123ABC*#--------'),
                           ('0123456789ABCD*#', b'0123456789ABCD*#'),
                           ('', bytes(16))):
-            self.change('DT MEM 10', text)
-            self.assertEqual(self.image()[0x1B0:0x1C0], raw)
+            self.change('DT MEM 9', text)
+            self.assertEqual(self.image()[0x1A0:0x1B0], raw)
 
     def test_function_list(self):
         settings = self.radio.get_settings()

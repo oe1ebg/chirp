@@ -8,7 +8,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: CHIRP\n"
 "Report-Msgid-Bugs-To: \n"
-"POT-Creation-Date: 2026-12-22 01:02+0100\n"
+"POT-Creation-Date: 2026-12-22 00:32+0100\n"
 "PO-Revision-Date: 2026-12-15 09:52+0100\n"
 "Last-Translator: Giovanni Scafora IK5TWZ <scafora.giovanni@gmail.com>\n"
 "Language-Team: CHIRP Italian Translation\n"
@@ -102,22 +102,22 @@ msgstr ""
 "1. Collega il cavo di programmazione alla presa MIC.\n"
 "2. Fai clic su OK."
 
-#: ../drivers/ft3185.py:567
+#: ../drivers/ft3185.py:516
 msgid ""
 "1. Connect the USB cable to the radio's USB jack.\n"
 "2. Turn the radio off. Hold [F MENU] and turn it on. The display shows M-EDTR.\n"
-"3. Turn the right knob to EDT RX. The radio's USB port restarts.\n"
+"3. Press the right knob once. The display shows EDT TX and the radio's USB port restarts.\n"
 "4. Click OK. If the port can not be opened, start again and select the new port.\n"
 "5. Press and hold the right knob on the radio until the transfer starts.\n"
 msgstr ""
 
-#: ../drivers/ft3185.py:558
+#: ../drivers/ft3185.py:526
 msgid ""
 "1. Connect the USB cable to the radio's USB jack.\n"
 "2. Turn the radio off. Hold [F MENU] and turn it on. The display shows M-EDTR.\n"
-"3. Turn the right knob to EDT TX. The radio's USB port restarts.\n"
+"3. Press the right knob once. The display shows EDT TX and the radio's USB port restarts. Turn the right knob to EDT RX.\n"
 "4. Click OK. If the port can not be opened, start again and select the new port.\n"
-"5. Press the right knob on the radio to start.\n"
+"5. Press and hold the right knob on the radio until the transfer starts.\n"
 msgstr ""
 
 #: ../drivers/alinco.py:609 ../drivers/alinco.py:618
@@ -3251,13 +3251,9 @@ msgstr ""
 "In questa versione, è supportato solo un sottoinsieme\n"
 "delle oltre 130 impostazioni radio disponibili.\n"
 
-#: ../drivers/ft3185.py:797
+#: ../drivers/ft3185.py:743
 #, python-format
 msgid "PMG channels are used in order: fill %s first"
-msgstr ""
-
-#: ../drivers/ft3185.py:801
-msgid "PMG channels have no name and no skip setting"
 msgstr ""
 
 #: ../sources/repeaterbook.py:359 ../sources/dmrmarc.py:52
@@ -4448,7 +4444,7 @@ msgstr "Questa immagine è in modalità sola lettura poiché proviene da una rad
 msgid "This is a live-mode radio, which means changes are sent to the radio in real-time as you make them. Upload is not necessary!"
 msgstr "Questa è una radio in modalità live, il che significa che le modifiche vengono inviate alla radio in tempo reale mentre vengono apportate. Il caricamento non è necessario!"
 
-#: ../drivers/ft3185.py:554
+#: ../drivers/ft3185.py:512
 msgid "This is a new driver for the FT-3185. Save a copy of the radio's current data (download it and save the file) before you upload anything."
 msgstr ""
 

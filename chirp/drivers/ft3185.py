@@ -28,14 +28,15 @@ Frames (ck = sum of all earlier bytes of the frame, mod 256):
   E  45 01 46               radio: end of the transfer
   ACK 06 01 07              PC: after S, after every T, after E
 
-The image is 6356 bytes. The radio never sends or asks for 0x10-0x2F
-(calibration), so those bytes stay zero in a downloaded image.
+The start frame is one byte shorter than its length byte says. The image
+is 6356 bytes. The radio never sends or asks for 0x10-0x2F (calibration),
+so those bytes stay zero in a downloaded image.
 """
 
 import logging
-import time
 
-from chirp import bitwise, chirp_common, directory, errors, memmap
+from chirp import bitwise, checksum, chirp_common, directory, errors
+from chirp import memmap
 from chirp.settings import (InvalidValueError, MemSetting, RadioSetting,
                             RadioSettingGroup, RadioSettings,
                             RadioSettingValueBoolean, RadioSettingValueList,
@@ -120,7 +121,8 @@ struct {
 
 struct {
   char digits[16];
-} dtmf[10];
+} dtmf[9];
+u8 unknown_dtmf[16];
 
 struct mchn vfo;
 struct mchn home;
@@ -155,18 +157,26 @@ MEMSIZE = 6356
 MODEL_CODE = b"AH087N"
 
 START_FRAME = bytes([0x53, 0x03, 0x00, 0x56])
-END_FRAME = bytes([0x45, 0x01, 0x46])
 ACK = bytes([0x06, 0x01, 0x07])
+OP_START = 0x53
 OP_DATA = 0x54         # radio -> PC, download
 OP_REQUEST = 0x52      # radio -> PC request and PC -> radio answer, upload
 OP_END = 0x45
-NEVER_SENT = range(0x10, 0x30)
 MAX_START_REPEATS = 5
-MAX_DATA = 252         # frame length byte is n + 3 and must fit in a byte
+# The user presses the radio's knob some time after clicking OK. This many
+# reads without any data are about a minute.
+START_TRIES = 240
 
-# The user presses the radio's knob some time after clicking OK
-START_TIMEOUT = 60.0
-FRAME_TIMEOUT = 5.0
+
+# The parts of the image that the radio transfers, as (start, end). It
+# sends or asks for each part in blocks of 32 bytes and a shorter last
+# block, always in this order. The calibration data is not transferred.
+REGIONS = [(0x0000, 0x0010), (0x0030, 0x0120), (0x0120, 0x01D0),
+           (0x01D0, 0x01E0), (0x01E0, 0x02C5), (0x02C5, 0x10B5),
+           (0x10B5, 0x111C), (0x111C, 0x112C), (0x112C, 0x1824),
+           (0x1824, 0x18D4)]
+BLOCKS = [(addr, min(32, end - addr))
+          for start, end in REGIONS for addr in range(start, end, 32)]
 
 
 def _check_image(data):
@@ -180,154 +190,118 @@ def _check_image(data):
                                 model.decode("ascii", "replace"))
 
 
-def _checksum(data):
-    return sum(data) & 0xFF
+def _read_frame(pipe, tries=1):
+    """Read one frame. Returns (type, data without the checksum), or None
+    if the radio sent nothing. tries is more than 1 where the radio waits
+    for the user."""
+    head = b""
+    for _i in range(tries):
+        head = pipe.read(2)
+        if head:
+            break
+    if not head:
+        return None
+    # The length byte counts the bytes after it. Only the start frame is
+    # one byte shorter than that.
+    size, body = 0, b""
+    if len(head) == 2:
+        size = 2 if head == START_FRAME[:2] else head[1]
+        body = pipe.read(size)
+    if not size or len(body) != size:
+        raise errors.RadioError("Short frame from the radio: %s" %
+                                (head + body).hex())
+    if checksum.checksum_8bit(head + body[:-1]) != body[-1]:
+        raise errors.RadioError("Checksum error in a frame")
+    return head[0], body[:-1]
 
 
-def _read_exact(pipe, count, timeout):
-    """Read exactly count bytes or raise RadioError after timeout seconds"""
-    deadline = time.monotonic() + timeout
-    data = b""
-    while len(data) < count:
-        if time.monotonic() > deadline:
-            raise errors.RadioError(
-                "The radio stopped responding. Restart it in M-EDTR mode and "
-                "repeat the whole transfer.")
-        data += pipe.read(count - len(data))
-    return data
-
-
-def _wait_start(pipe):
-    """Wait for the radio's start frame and ACK it; ACK repeats of it.
-
-    The radio sometimes repeats the start frame instead of taking our
-    ACK. Returns the first byte of the next frame (the first data frame
-    or request, or the end frame).
-    """
-    deadline = time.monotonic() + START_TIMEOUT
-    received = b""
-    while received != START_FRAME:
-        if time.monotonic() > deadline:
-            if not received:
-                raise errors.RadioNoResponse()
-            raise errors.RadioError(
-                "Received data, but the radio did not start the transfer. "
-                "Check the selected port and the mode of the radio.")
-        # Noise may come first, so look at the last bytes only
-        received = (received + pipe.read(1))[-len(START_FRAME):]
-
+def _start(pipe):
+    """Wait for the radio's start frame and ACK it. The radio sometimes
+    repeats the start frame instead of taking our ACK. Returns the first
+    frame after it, as _read_frame() does."""
+    start = (OP_START, START_FRAME[2:3])
+    frame = _read_frame(pipe, START_TRIES)
+    if frame is None:
+        raise errors.RadioNoResponse()
+    if frame != start:
+        raise errors.RadioError(
+            "Received data, but the radio did not start the transfer. "
+            "Check the selected port and the mode of the radio.")
     for _i in range(MAX_START_REPEATS + 1):
         pipe.write(ACK)
         # On upload the radio may wait for the user here as well
-        first = _read_exact(pipe, 1, START_TIMEOUT)
-        if first != START_FRAME[:1]:
-            return first
-        frame = first + _read_exact(pipe, 3, FRAME_TIMEOUT)
-        if frame != START_FRAME:
-            raise errors.RadioError(
-                "Unexpected start frame from the radio: %s" % frame.hex())
+        frame = _read_frame(pipe, START_TRIES)
+        if frame != start:
+            return frame
     raise errors.RadioError("The radio keeps repeating its start frame")
 
 
-def _finish(pipe):
-    """Read the rest of the end frame and ACK it"""
-    if _read_exact(pipe, 2, FRAME_TIMEOUT) != END_FRAME[1:]:
-        raise errors.RadioError("Bad end frame from the radio")
-    pipe.write(ACK)
-
-
-class _Progress:
-    """Keeps track of the transferred bytes"""
-
-    def __init__(self, radio, msg):
-        self._radio = radio
-        self._msg = msg
-        self._done = bytearray(MEMSIZE)
-        self.total = MEMSIZE - len(NEVER_SENT)
-
-    @property
-    def count(self):
-        return sum(self._done)
-
-    def add(self, addr, count):
-        self._done[addr:addr + count] = b"\x01" * count
-        status = chirp_common.Status()
-        status.msg = self._msg
-        status.cur = self.count
-        status.max = self.total
-        self._radio.status_fn(status)
-
-    def check_complete(self):
-        if self.count != self.total:
-            raise errors.RadioError(
-                "The radio ended the transfer too early (%d of %d bytes)" %
-                (self.count, self.total))
-
-
-def _check_range(addr, count):
-    """Raise RadioError for a block outside the image or in the
-    calibration area, which must stay as it is in the radio"""
-    if not 1 <= count <= MAX_DATA or addr + count > MEMSIZE:
+def _expect(frame, op):
+    """Return the data of frame, which must be of type op"""
+    if frame is None:
         raise errors.RadioError(
-            "Block outside the image (0x%04X + %d)" % (addr, count))
-    if addr < NEVER_SENT.stop and addr + count > NEVER_SENT.start:
+            "The radio stopped responding. Restart it in M-EDTR mode and "
+            "repeat the whole transfer.")
+    if frame[0] != op:
+        if frame[0] == OP_END:
+            raise errors.RadioError("The radio ended the transfer too early")
         raise errors.RadioError(
-            "Block in the calibration data (0x%04X + %d)" % (addr, count))
+            "Unexpected frame from the radio (type 0x%02X)" % frame[0])
+    return frame[1]
+
+
+def _status(radio, msg, done):
+    status = chirp_common.Status()
+    status.msg = msg
+    status.cur = done
+    status.max = sum(size for _addr, size in BLOCKS)
+    radio.status_fn(status)
 
 
 def _download(radio):
     """Receive the image from the radio; return a MemoryMapBytes."""
     pipe = radio.pipe
     image = bytearray(MEMSIZE)
-    progress = _Progress(radio, "Cloning from radio")
+    done = 0
 
-    head = _wait_start(pipe)
-    while head[0] != OP_END:
-        if head[0] != OP_DATA:
+    frame = _start(pipe)
+    for addr, size in BLOCKS:
+        data = _expect(frame, OP_DATA)
+        if data[:2] != addr.to_bytes(2, "big") or len(data) != size + 2:
             raise errors.RadioError(
-                "Unexpected frame from the radio (type 0x%02X)" % head[0])
-        length = _read_exact(pipe, 1, FRAME_TIMEOUT)
-        if length[0] < 4:
-            raise errors.RadioError("Bad frame length %d" % length[0])
-        frame = head + length + _read_exact(pipe, length[0], FRAME_TIMEOUT)
-        if _checksum(frame[:-1]) != frame[-1]:
-            raise errors.RadioError("Checksum error in a frame")
-        addr = frame[2] << 8 | frame[3]
-        data = frame[4:-1]
-        _check_range(addr, len(data))
-        image[addr:addr + len(data)] = data
+                "Unexpected block from the radio: %s" % data[:2].hex())
+        image[addr:addr + size] = data[2:]
         pipe.write(ACK)
-        progress.add(addr, len(data))
-        head = _read_exact(pipe, 1, FRAME_TIMEOUT)
-    _finish(pipe)
-    progress.check_complete()
+        done += size
+        _status(radio, "Cloning from radio", done)
+        frame = _read_frame(pipe)
+    _expect(frame, OP_END)
+    pipe.write(ACK)
     return memmap.MemoryMapBytes(bytes(image))
 
 
 def _upload(radio):
-    """Serve the radio's requests from radio._mmap."""
+    """Send the blocks of radio._mmap that the radio asks for."""
     pipe = radio.pipe
     image = bytes(radio.get_mmap().get_packed())
     _check_image(image)
-    progress = _Progress(radio, "Cloning to radio")
+    done = 0
 
-    head = _wait_start(pipe)
-    while head[0] != OP_END:
-        request = head + _read_exact(pipe, 5, FRAME_TIMEOUT)
-        if (request[0] != OP_REQUEST or request[1] != 0x04 or
-                _checksum(request[:5]) != request[5]):
+    frame = _start(pipe)
+    for addr, size in BLOCKS:
+        where = addr.to_bytes(2, "big")
+        request = _expect(frame, OP_REQUEST)
+        if request != where + bytes([size]):
             raise errors.RadioError(
                 "Unexpected request from the radio: %s" % request.hex())
-        addr = request[2] << 8 | request[3]
-        count = request[4]
-        _check_range(addr, count)
-        frame = bytes([OP_REQUEST, count + 3, request[2], request[3]])
-        frame += image[addr:addr + count]
-        pipe.write(frame + bytes([_checksum(frame)]))
-        progress.add(addr, count)
-        head = _read_exact(pipe, 1, FRAME_TIMEOUT)
-    _finish(pipe)
-    progress.check_complete()
+        answer = bytes([OP_REQUEST, size + 3]) + where
+        answer += image[addr:addr + size]
+        pipe.write(answer + bytes([checksum.checksum_8bit(answer)]))
+        done += size
+        _status(radio, "Cloning to radio", done)
+        frame = _read_frame(pipe)
+    _expect(frame, OP_END)
+    pipe.write(ACK)
 
 
 N_MEMORIES = 200
@@ -347,71 +321,54 @@ for _i, _name in enumerate(SPECIAL_PMG):
 SPECIALS_BY_NUMBER = {v: k for k, v in SPECIALS.items()}
 
 DUPLEXES = ["", "-", "+", "split"]
-# Tone mode nibble 0-4. The nibbles 5-8 (pager, D code, T DCS, D tone)
-# have no CHIRP equivalent and are kept in an extra setting.
+# Tone mode nibble 0-4. Nibble 5 is the pager, which has no CHIRP
+# equivalent and is an extra setting. 6-8 are the radio's D CODE, T DCS
+# and D TONE. TSQL and DTCS with different TX and RX values are the cross
+# modes Tone->Tone and DTCS->DTCS.
 TMODES = ["", "Tone", "TSQL", "DTCS", "TSQL-R"]
-EXT_TONES = [("Off", 0), ("Pager", 5), ("D Code", 6), ("T DCS", 7),
-             ("D Tone", 8)]
+TMODE_PAGER = 5
+CROSS_MODES = {"Tone->Tone": 2, "DTCS->DTCS": 3, "DTCS->": 6,
+               "Tone->DTCS": 7, "DTCS->Tone": 8}
+CROSS_BY_NIBBLE = {6: "DTCS->", 7: "Tone->DTCS", 8: "DTCS->Tone"}
 # Step nibble -> kHz
-STEPS = [5.0, 6.25, 10.0, 12.5, 15.0, 20.0, 25.0, 50.0, 100.0, 9.0]
+STEPS = [5.0, 6.25, 10.0, 12.5, 15.0, 20.0, 25.0, 50.0, 100.0]
 # Step sizes the radio uses for the "frequency is off the step grid"
-# flag, in 10 Hz units. 6.25 and 9 kHz are treated like 5 kHz.
-STEP_CHECK = [500, 500, 1000, 1250, 1500, 2000, 2500, 5000, 10000, 500]
+# flag, in 10 Hz units. 6.25 kHz is treated like 5 kHz.
+STEP_CHECK = [500, 500, 1000, 1250, 1500, 2000, 2500, 5000, 10000]
 # Power levels and their nibbles, checked against the radio's TX PWR
 # menu. The radio itself writes 0 on factory channels, which is full power.
 POWER_LEVELS = [chirp_common.PowerLevel("%d W" % w, watts=w)
                 for w in (5, 20, 50, 85)]
 POWER_NIBBLES = [8, 9, 10, 2]
-BELLS = ["Off", "1 time", "3 times", "5 times", "8 times", "Continuous",
-         "Unknown 6", "Unknown 7"]
+BELLS = ["Off", "1 time", "3 times", "5 times", "8 times", "Continuous"]
 # Characters the radio's name editor accepts.
 LEGAL_NAME_CHARS = ('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ '
                     '!"\\$#%\'()*+,-/|:<=>?@[&]^_')
 NAME_LEN = 6
-DEFAULT_OFFSET = 60000  # 600 kHz in 10 Hz units
 BAND = (136000000, 174000000)
 
-# Record of a channel that is created from scratch: auto step on,
-# 600 kHz offset, 88.5 Hz tones (index 8), full power.
+# Record that set_memory() starts from: auto step on, 600 kHz offset,
+# 88.5 Hz tones (index 8), full power.
 NEW_RECORD = bytes([0x20, 0x00, 0x00, 0x20, 0, 0, 0, 0,
                     0x00, 0x00, 0x06, 0x00, 8, 8, 0, 0])
 
 
 def _decode_name(raw):
-    """Name from the 8 stored bytes: 0xff first = empty, else 6 chars."""
-    raw = bytes(raw)
-    if raw[0] == 0xFF:
-        return ""
-    out = ""
-    for b in raw[:NAME_LEN]:
-        out += chr(b) if 0x20 <= b < 0x7F else " "
-    return out.rstrip()
+    """Name from the 8 stored bytes, which are padded with 0xff"""
+    return raw.rstrip(b"\xff").decode("ascii", errors="ignore").rstrip()
 
 
 def _encode_name(name):
-    name = name.rstrip()
-    if not name:
-        return b"\xff" * 8
-    name = name.ljust(NAME_LEN)[:NAME_LEN]
-    return name.encode("ascii", "replace") + b"\xff\xff"
+    name = name.rstrip()[:NAME_LEN].encode("ascii", "replace")
+    return name.ljust(8, b"\xff")
 
 
-def _bool_value(raw):
-    """Boolean for a stored byte. Any other value than 0 is on and stays
-    as it is until the user changes it."""
-    raw = int(raw)
-    return RadioSettingValueBoolean(bool(raw), mem_vals=(0, raw or 1))
-
-
-def _map_value(options, raw, first=0):
+def _list_value(options, raw, first=0):
     """List for a stored number; first is the number of the first option.
-    A number the radio's menu does not know gets its own "Unknown" entry,
-    so it shows and can be kept."""
-    raw = int(raw)
-    entries = [(option, first + i) for i, option in enumerate(options)]
-    if not first <= raw < first + len(options):
-        entries.append(("Unknown (%d)" % raw, raw))
-    return RadioSettingValueMap(entries, mem_val=raw)
+    CHIRP marks a number that is not in the list as invalid."""
+    return RadioSettingValueMap(
+        [(option, first + i) for i, option in enumerate(options)],
+        mem_val=int(raw))
 
 
 def _documented(setting, doc):
@@ -423,7 +380,9 @@ def _documented(setting, doc):
 # index into the list (pager codes are 1-based CTCSS tone numbers).
 KEY_FUNCTIONS = ["ARTS", "SCN ON", "HOME", "RPT.SFT", "REV", "TX PWR",
                  "SQL.OFF", "T-CALL", "DW", "WX-CH"]
-PAGER_TONES = ["%.1f" % t for t in chirp_common.TONES]
+# The radio shows a pager code as two tone numbers, such as 05.47
+PAGER_TONES = ["%02d (%.1f)" % (i + 1, t)
+               for i, t in enumerate(chirp_common.TONES)]
 
 # The 44 Setup Menu items in menu order. The function list stores for each
 # item the F key (1-9) it is on, 0 = not on the list.
@@ -438,7 +397,7 @@ MENU_NAMES = [
 N_FKEYS = 9
 FKEY_NONE = "(none)"
 
-DTMF_COUNT = 10
+DTMF_COUNT = 9
 DTMF_LEN = 16
 DTMF_CHARS = "0123456789ABCD*#"
 
@@ -544,7 +503,6 @@ class FT3185Radio(chirp_common.CloneModeRadio):
     VENDOR = "Yaesu"
     MODEL = "FT-3185"
     BAUD_RATE = 115200
-    NEEDS_COMPAT_SERIAL = False
     _memsize = MEMSIZE
 
     @classmethod
@@ -558,17 +516,19 @@ class FT3185Radio(chirp_common.CloneModeRadio):
             "1. Connect the USB cable to the radio's USB jack.\n"
             "2. Turn the radio off. Hold [F MENU] and turn it on. The "
             "display shows M-EDTR.\n"
-            "3. Turn the right knob to EDT TX. The radio's USB port "
-            "restarts.\n"
+            "3. Press the right knob once. The display shows EDT TX and "
+            "the radio's USB port restarts.\n"
             "4. Click OK. If the port can not be opened, start again and "
             "select the new port.\n"
-            "5. Press the right knob on the radio to start.\n")
+            "5. Press and hold the right knob on the radio until the "
+            "transfer starts.\n")
         rp.pre_upload = _(
             "1. Connect the USB cable to the radio's USB jack.\n"
             "2. Turn the radio off. Hold [F MENU] and turn it on. The "
             "display shows M-EDTR.\n"
-            "3. Turn the right knob to EDT RX. The radio's USB port "
-            "restarts.\n"
+            "3. Press the right knob once. The display shows EDT TX and "
+            "the radio's USB port restarts. Turn the right knob to EDT "
+            "RX.\n"
             "4. Click OK. If the port can not be opened, start again and "
             "select the new port.\n"
             "5. Press and hold the right knob on the radio until the "
@@ -607,9 +567,9 @@ class FT3185Radio(chirp_common.CloneModeRadio):
         rf = chirp_common.RadioFeatures()
         rf.has_bank = False
         rf.has_ctone = True
-        rf.has_rx_dtcs = False
+        rf.has_rx_dtcs = True
         rf.has_dtcs_polarity = True
-        rf.has_cross = False
+        rf.has_cross = True
         rf.has_tuning_step = True
         rf.has_settings = True
         rf.has_offset = True
@@ -618,7 +578,8 @@ class FT3185Radio(chirp_common.CloneModeRadio):
         rf.has_comment = False
         rf.can_odd_split = True
         rf.valid_modes = ["FM", "NFM"]
-        rf.valid_tmodes = list(TMODES)
+        rf.valid_tmodes = TMODES + ["Cross"]
+        rf.valid_cross_modes = list(CROSS_MODES)
         rf.valid_duplexes = list(DUPLEXES)
         rf.valid_tuning_steps = sorted(STEPS)
         rf.valid_power_levels = list(POWER_LEVELS)
@@ -674,21 +635,6 @@ class FT3185Radio(chirp_common.CloneModeRadio):
         return not int(_info.used)
 
     @staticmethod
-    def _step_khz(nibble):
-        return STEPS[nibble] if nibble < len(STEPS) else STEPS[0]
-
-    @staticmethod
-    def _duplex(nibble):
-        return DUPLEXES[nibble] if nibble < len(DUPLEXES) else ""
-
-    @staticmethod
-    def _tone_mode(nibble):
-        """-> (CHIRP tone mode, value for the ext_tone setting)"""
-        if nibble < len(TMODES):
-            return TMODES[nibble], 0
-        return "", nibble if nibble in dict(EXT_TONES).values() else 0
-
-    @staticmethod
     def _power_level(nibble):
         if nibble in POWER_NIBBLES:
             return POWER_LEVELS[POWER_NIBBLES.index(nibble)]
@@ -704,69 +650,70 @@ class FT3185Radio(chirp_common.CloneModeRadio):
             mem.immutable = ["number", "extd_number"]
         else:
             mem.number = number
+        # What is fixed for this channel; set after the fields are filled in
+        fixed = []
+        if kind == "pmg":
+            # PMG channels have no name and no skip setting
+            fixed = ["name", "skip"]
+        elif kind == "home":
+            # The radio always has a home channel.
+            fixed = ["empty"]
         if self._is_empty(_mem, _info, kind, special):
             mem.empty = True
+            if kind == "pmg":
+                mem.immutable += fixed
             return mem
-        if kind == "home":
-            # The radio always has a home channel.
-            mem.immutable += ["empty"]
 
         mem.freq = int(_mem.freq) * 10
         if _name is not None:
-            mem.name = _decode_name(_name.get_raw(asbytes=True))
+            mem.name = _decode_name(_name.get_raw())
         mem.mode = "NFM" if int(_mem.narrow) else "FM"
         mem.skip = "S" if _info is not None and int(_info.skip) else ""
-        mem.tuning_step = self._step_khz(int(_mem.step))
+        step = int(_mem.step)
+        mem.tuning_step = STEPS[step] if step < len(STEPS) else STEPS[0]
         mem.power = self._power_level(int(_mem.power))
 
-        mem.duplex = self._duplex(int(_mem.duplex))
+        duplex = int(_mem.duplex)
+        mem.duplex = DUPLEXES[duplex] if duplex < len(DUPLEXES) else ""
         mem.offset = int(_mem.offset) * 10
 
-        mem.tmode, ext_tone = self._tone_mode(int(_mem.tmode))
         mem.rtone = chirp_common.TONES[min(int(_mem.tx_tone), 49)]
         mem.ctone = chirp_common.TONES[min(int(_mem.rx_tone), 49)]
         mem.dtcs = chirp_common.DTCS_CODES[min(int(_mem.tx_dcs), 103)]
         mem.rx_dtcs = chirp_common.DTCS_CODES[min(int(_mem.rx_dcs), 103)]
         mem.dtcs_polarity = "RR" if int(_mem.dcs_invert) else "NN"
-        mem.extra = self._get_extra(_mem, _info, ext_tone, mem)
+        tmode = int(_mem.tmode)
+        if tmode in CROSS_BY_NIBBLE:
+            mem.tmode = "Cross"
+            mem.cross_mode = CROSS_BY_NIBBLE[tmode]
+        elif tmode < len(TMODES):
+            mem.tmode = TMODES[tmode]
+            if mem.tmode == "TSQL" and mem.rtone != mem.ctone:
+                mem.tmode = "Cross"
+                mem.cross_mode = "Tone->Tone"
+            elif mem.tmode == "DTCS" and mem.dtcs != mem.rx_dtcs:
+                mem.tmode = "Cross"
+                mem.cross_mode = "DTCS->DTCS"
+        mem.extra = self._get_extra(_mem, _info, mem)
+        mem.immutable += fixed
         return mem
 
     @staticmethod
-    def _tone_pair(mem):
-        """Text for TX and RX values that differ where CHIRP shows one
-
-        The radio stores a TX and an RX value for tones and codes. CHIRP
-        shows only ctone for TSQL and only dtcs for DTCS. Returns "" if
-        there is nothing to show.
-        """
-        if mem.tmode in ("TSQL", "TSQL-R") and mem.rtone != mem.ctone:
-            return "TX %.1f, RX %.1f" % (mem.rtone, mem.ctone)
-        if mem.tmode == "DTCS" and mem.dtcs != mem.rx_dtcs:
-            return "TX %03i, RX %03i" % (mem.dtcs, mem.rx_dtcs)
-        return ""
-
-    def _get_extra(self, _mem, _info, ext_tone, mem):
+    def _get_extra(_mem, _info, mem):
         extra = RadioSettingGroup("extra", "Extra")
         extra.append(_documented(
-            RadioSetting("ext_tone", "Special tone mode", RadioSettingValueMap(
-                EXT_TONES, mem_val=ext_tone)),
-            "Tone modes the radio has beyond CHIRP's: pager, D code, "
-            "T DCS and D tone. Only used while the tone mode is empty."))
-        pair = self._tone_pair(mem)
-        if pair:
-            value = RadioSettingValueString(0, len(pair), pair)
-            value.set_mutable(False)
-            extra.append(_documented(
-                RadioSetting("tone_pair", "Different TX and RX tone", value),
-                "The radio stores a different tone or code for TX and RX. "
-                "Changing the tone or the tone mode makes them equal."))
+            MemSetting("tmode", "Pager", RadioSettingValueBoolean(
+                int(_mem.tmode) == TMODE_PAGER, mem_vals=(0, TMODE_PAGER))),
+            "Pager (EPCS) squelch, which CHIRP has no tone mode for. Only "
+            "used while the tone mode is empty."))
         extra.append(_documented(
-            MemSetting("auto_step", "Auto step", _bool_value(_mem.auto_step)),
+            MemSetting("auto_step", "Auto step",
+                       RadioSettingValueBoolean(bool(_mem.auto_step))),
             "STEP AUTO: the radio picks the tuning step from the band."))
         if _info is not None:
             extra.append(_documented(
                 MemSetting("priority", "Priority",
-                           _bool_value(_info.priority)),
+                           RadioSettingValueBoolean(bool(_info.priority))),
                 "Priority channel for dual watch."))
             extra.append(_documented(
                 MemSetting("show_name", "Show name",
@@ -775,13 +722,12 @@ class FT3185Radio(chirp_common.CloneModeRadio):
                 "Show the channel name, if it has one, instead of the "
                 "frequency."))
         extra.append(_documented(
-            MemSetting("bell", "Bell", RadioSettingValueList(
-                BELLS, current_index=int(_mem.bell))),
+            MemSetting("bell", "Bell", _list_value(BELLS, _mem.bell)),
             "BELL: number of bell ringer repetitions for CTCSS, DCS and "
             "EPCS."))
         extra.append(_documented(
             MemSetting("clock_shift", "Clock shift (CLK.TYP B)",
-                       _bool_value(_mem.clock_shift)),
+                       RadioSettingValueBoolean(bool(_mem.clock_shift))),
             "CLK.TYP: shift the CPU clock to avoid birdies "
             "(off = TYP A, on = TYP B)."))
         return extra
@@ -796,9 +742,6 @@ class FT3185Radio(chirp_common.CloneModeRadio):
             msgs.append(chirp_common.ValidationError(
                 _("PMG channels are used in order: fill %s first") %
                 SPECIAL_PMG[count]))
-        if mem.name or mem.skip:
-            msgs.append(chirp_common.ValidationWarning(
-                _("PMG channels have no name and no skip setting")))
         return msgs
 
     def set_memory(self, mem):
@@ -812,87 +755,58 @@ class FT3185Radio(chirp_common.CloneModeRadio):
             self._erase(_info, kind, was_empty)
             return
 
-        # Only memories from this driver have these. A new memory or one
-        # from another radio does not.
-        extra = {setting.get_name(): setting for setting in mem.extra or []}
-        if "ext_tone" not in extra:
-            extra = {}
-
-        if was_empty:
-            _mem.set_raw(NEW_RECORD)
-            if _info is not None:
-                _info.skip = 0
-                _info.priority = 0
-                _info.show_name = 0
-            if _name is not None:
-                _name.set_raw(_encode_name(""))
-
-        self._set_frequency(_mem, mem, extra, was_empty)
-        self._set_tones(_mem, mem, extra)
-        # Nibble 0 reads as full power: keep it if nothing changed.
-        if (mem.power in POWER_LEVELS and
-                mem.power != self._power_level(int(_mem.power))):
+        # Every field is written, nothing of the old channel is kept
+        _mem.set_raw(NEW_RECORD)
+        _mem.freq = mem.freq // 10
+        _mem.narrow = 1 if mem.mode == "NFM" else 0
+        _mem.step = STEPS.index(mem.tuning_step)
+        # The radio's flag for a frequency that is off the step grid
+        check = STEP_CHECK[int(_mem.step)]
+        _mem.step_change = 1 if int(_mem.freq) % check else 0
+        _mem.duplex = DUPLEXES.index(mem.duplex)
+        # A simplex channel keeps a repeater shift for later use, but not
+        # the TX frequency of a split
+        if mem.duplex or mem.offset < BAND[0]:
+            _mem.offset = mem.offset // 10
+        if mem.power in POWER_LEVELS:
             _mem.power = POWER_NIBBLES[POWER_LEVELS.index(mem.power)]
 
-        for name in ("auto_step", "bell", "clock_shift"):
+        # Extra settings come only with a memory from this driver
+        extra = {setting.get_name(): setting for setting in mem.extra or []
+                 if isinstance(setting, MemSetting)}
+        for name in ("tmode", "auto_step", "bell", "clock_shift"):
             if name in extra:
                 extra[name].apply_to_memobj(_mem)
+        self._set_tones(_mem, mem)
 
         if kind == "pmg":
             if was_empty:
                 self._memobj.pmg_count = self._pmg_count() + 1
             return
 
+        _name.set_raw(_encode_name(mem.name))
         _info.skip = 1 if mem.skip == "S" else 0
+        _info.priority = 0
+        # With this bit set, the radio shows the name and not the
+        # frequency, also when the name is empty
+        _info.show_name = 1 if mem.name.rstrip() else 0
         if "priority" in extra:
             extra["priority"].apply_to_memobj(_info)
-        name = mem.name.rstrip()
-        if name != _decode_name(_name.get_raw(asbytes=True)):
-            _name.set_raw(_encode_name(name))
-            _info.show_name = int(bool(name))
-        if name and "show_name" in extra:
+        if _info.show_name and "show_name" in extra:
             extra["show_name"].apply_to_memobj(_info)
         if kind != "home":
             _info.used = 1
 
-    def _set_frequency(self, _mem, mem, extra, was_empty):
-        """Set frequency, mode, step, duplex and offset"""
-        old = (int(_mem.freq), int(_mem.step))
-        was_split = int(_mem.duplex) == DUPLEXES.index("split")
-
-        _mem.freq = mem.freq // 10
-        _mem.narrow = 1 if mem.mode == "NFM" else 0
-        # Keep an unknown step unless the user really changed it.
-        if (mem.tuning_step in STEPS and
-                mem.tuning_step != self._step_khz(int(_mem.step))):
-            _mem.step = STEPS.index(mem.tuning_step)
-        step = int(_mem.step)
-        if was_empty or old != (int(_mem.freq), step):
-            check = STEP_CHECK[step] if step < len(STEP_CHECK) else 500
-            _mem.step_change = 1 if int(_mem.freq) % check else 0
-
-        if mem.duplex != self._duplex(int(_mem.duplex)):
-            _mem.duplex = DUPLEXES.index(mem.duplex)
-        # The radio keeps the offset of a simplex channel. A new memory has
-        # none, and after split the field still holds the TX frequency.
-        if mem.duplex or ((extra or mem.offset) and mem.offset < BAND[0]):
-            _mem.offset = mem.offset // 10
-        elif was_split:
-            _mem.offset = DEFAULT_OFFSET
-
-    def _set_tones(self, _mem, mem, extra):
-        """Set tone mode, tones and codes"""
-        ext_tone = int(extra["ext_tone"].value) if extra else 0
-        mode = (mem.tmode, 0 if mem.tmode else ext_tone)
-        if mode != self._tone_mode(int(_mem.tmode)):
-            _mem.tmode = TMODES.index(mem.tmode) if mem.tmode else ext_tone
-
+    @staticmethod
+    def _set_tones(_mem, mem):
+        """Set tone mode, tones and codes. The tone mode stays as it is
+        (off or pager) if mem has none."""
         rtone, rx_dtcs = mem.rtone, mem.rx_dtcs
-        pair = str(extra["tone_pair"].value) if "tone_pair" in extra else ""
-        if self._tone_pair(mem) != pair:
-            # CHIRP does not show rtone for TSQL and rx_dtcs for DTCS, so
-            # they follow the shown value. Only a pair that came from the
-            # radio and was not edited stays different.
+        if mem.tmode == "Cross":
+            _mem.tmode = CROSS_MODES[mem.cross_mode]
+        elif mem.tmode:
+            _mem.tmode = TMODES.index(mem.tmode)
+            # One value for TX and RX: ctone for TSQL, dtcs for DTCS
             if mem.tmode in ("TSQL", "TSQL-R"):
                 rtone = mem.ctone
             elif mem.tmode == "DTCS":
@@ -948,11 +862,11 @@ class FT3185Radio(chirp_common.CloneModeRadio):
         for part in path.replace("[", ".").replace("]", "").split("."):
             raw = raw[int(part)] if part.isdigit() else getattr(raw, part)
         if options is None:
-            value = _bool_value(raw)
+            value = RadioSettingValueBoolean(bool(raw))
         else:
             # Pager codes are 1-based tone numbers
-            value = _map_value(options, raw,
-                               first=1 if options is PAGER_TONES else 0)
+            value = _list_value(options, raw,
+                                first=1 if options is PAGER_TONES else 0)
         return _documented(MemSetting(path, label, value), doc)
 
     def _get_dtmf_memory(self, i):
