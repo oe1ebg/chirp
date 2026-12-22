@@ -76,6 +76,16 @@ check before you push:
 
 It needs `gettext` and `wdiff`. It rebuilds the locale files and writes
 temporary files to the working directory, so look at `git status` afterwards.
+Without `wdiff` the script still exits with 0, but its similarity check did
+not run.
+
+Without tox on the PATH, the environments it created still work:
+`.tox/driver/bin/python -m pytest ...` for tests, and
+`PATH="$PWD/.tox/style/bin:$PATH" python tools/cpep8.py` for the style
+check, which needs `flake8` on the PATH.
+
+Any change to a string in `_()` needs `make -C chirp/locale clean all`, and
+the changed `.po` files belong in the commit.
 
 ## Project rules
 
@@ -260,6 +270,47 @@ Sources: DevelopersAdd_a_Radio and DevelopersDriverNotes.
   RX-only bands and sub-bands, non-default modes, and extra settings with
   varied values.
 
+## Verify on the radio
+
+These points are not wiki text. They come from the work on one driver, where
+each of them cost a round of testing.
+
+- Unit tests and a byte-identical download/upload round trip do not test
+  `set_memory()`. Write channels with CHIRP, upload, and read them on the
+  radio's display: with and without a name, each power level, each tone
+  mode, each special channel type.
+- Take the transfer block list from a recording of the real radio, not from
+  a test that the same author wrote. Replay the recording through the
+  driver's download function before you ask the user to try it.
+- Check counts against the manual and the radio: number of memories, DTMF
+  memories, name length. A slot the radio does not offer is not a slot.
+- A flag can have a visible effect in a state the vendor software never
+  writes. Example: "show name" set on a channel without a name made the
+  radio show an empty name. Compare with what the radio writes itself when
+  it stores a channel from the VFO.
+- To find what a bit means, change one thing on the radio and download.
+  Confirm on the display that the change took effect before you store the
+  channel. Two channels that come back identical can mean that the setting
+  was not applied, not that it is not stored.
+- Do not remove or rename a field after one observation that does not fit.
+  Find a second, independent one first.
+- The radio can override what a channel stores. Example: with automatic
+  repeater shift on, a stored shift outside the repeater segment was shown
+  and used as simplex. Switch such functions off before you conclude that
+  the driver wrote a wrong value.
+- The CHIRP memory editor fills in duplex, offset and step from its band
+  plan when the user types a frequency. A test channel can therefore hold
+  values that nobody entered. Read the saved image before you interpret
+  what the radio shows.
+- When a transfer fails with no data at all, check the host side before the
+  driver: another program that holds the port, or a USB link that stayed
+  attached through a power cycle of the radio. Unplug the cable. A radio
+  message such as "NO USB" can also mean that the host stopped answering.
+- Keep bytes with unknown meaning unchanged and say in the PR that they are
+  unknown.
+- Keep a backup image from before the first upload, and say which image
+  restores the user's normal setup when the tests are done.
+
 ## Tone modes
 
 Source: DevelopersToneModes. `Memory.tmode` selects the mode:
@@ -310,3 +361,36 @@ a recent driver PR.
 - Do not add wrapper classes around `chirp_common.Status`.
 - In transfer code, prefer a `for` loop over a known list of blocks to an
   open `while` loop.
+- `get_memory()` must return the same set of `mem.extra` settings for every
+  non-empty memory of a (sub-)device, special channels included. The UI
+  takes the columns of its expanded view from that structure. If a setting
+  does not apply to a memory, return it anyway, make it immutable with
+  `set_mutable(False)`, and skip it in `set_memory()`.
+- Use `struct.pack()` and `struct.unpack()`, not `int.to_bytes()` and
+  `int.from_bytes()`.
+- An error from `validate_memory()` is one line of text. If the rule is
+  about which memory can be edited at all, prefer to make the memory
+  immutable, so that the user does not need the explanation.
+- The repo has no `AGENTS.md` on purpose. Do not propose one in a PR. That
+  an agent followed the rules does not make a change ready to merge.
+
+## Working on a PR under review
+
+- Before the first review, the PR is one squashed commit.
+- After a review, push the changes as additional commits. GitHub shows the
+  difference between two pushes badly, and a reviewer reads a small commit
+  faster than a replaced one. Squash before the merge, when the maintainer
+  says the change is ready.
+- Do not rebase and revise in one force-push: the comparison then also
+  contains everything that changed in master.
+- If a force-push is needed, first push the old commit to a branch of the
+  fork, so that it stays available.
+- A compare link with three dots (`a...b`) shows `b` against the merge base
+  of the two, not against `a`. Open a link and read what it shows before
+  you post it.
+- Review comments stay in the conversation after a force-push, marked as
+  outdated, with the code they were written on. Answer each one in its own
+  thread and say what changed. If a suggestion was not taken literally,
+  give the reason (for example a shared test that fails with it).
+- Do not push to the PR branch or post on the PR without the owner's
+  approval of the exact content.
